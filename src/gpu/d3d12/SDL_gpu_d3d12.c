@@ -882,6 +882,11 @@ struct D3D12Renderer
     SDL_iconv_t iconv;
 
     ID3D12CommandQueue *commandQueue;
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    SDL_IOStream *asteriaTimingFile;
+    Uint64 asteriaTimingNext;
+    bool asteriaTimingOpenAttempted;
+#endif
 
     bool debug_mode;
     bool GPUUploadHeapSupported;
@@ -976,6 +981,16 @@ struct D3D12CommandBuffer
 
     ID3D12CommandAllocator *commandAllocator;
     ID3D12GraphicsCommandList *graphicsCommandList;
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    ID3D12QueryHeap *asteriaTimingHeap;
+    ID3D12Resource *asteriaTimingReadback;
+    Uint32 asteriaTimingCount;
+    Uint64 asteriaTimingSerial;
+    bool asteriaTimingFailed;
+    bool asteriaTimingOverflow;
+    char asteriaTimingFrame[96];
+    char asteriaTimingNames[64][192];
+#endif
     D3D12Fence *inFlightFence;
     bool autoReleaseFence;
 
@@ -1204,6 +1219,9 @@ struct D3D12UniformBuffer
     Uint32 drawOffset;
 };
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+#include "SDL_asteria_gpu_timing.h"
+#endif
 // Forward function declarations
 
 static void D3D12_ReleaseWindow(SDL_GPURenderer *driverData, SDL_Window *window);
@@ -1590,6 +1608,10 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     if (commandBuffer->commandAllocator) {
         ID3D12CommandAllocator_Release(commandBuffer->commandAllocator);
     }
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    if (commandBuffer->asteriaTimingHeap) ID3D12QueryHeap_Release(commandBuffer->asteriaTimingHeap);
+    if (commandBuffer->asteriaTimingReadback) ID3D12Resource_Release(commandBuffer->asteriaTimingReadback);
+#endif
     SDL_free(commandBuffer->presentDatas);
     SDL_free(commandBuffer->usedTextures);
     SDL_DestroyHashTable(commandBuffer->usedBufferSet);
@@ -1619,6 +1641,9 @@ static void D3D12_INTERNAL_DestroyFence(D3D12Fence *fence)
 
 static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
 {
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    if (renderer->asteriaTimingFile) SDL_CloseIO(renderer->asteriaTimingFile);
+#endif
     // Release uniform buffers
     for (Uint32 i = 0; i < renderer->uniformBufferPoolCount; i += 1) {
         D3D12_INTERNAL_DestroyBuffer(
@@ -2160,6 +2185,9 @@ static void D3D12_InsertDebugLabel(
     const char *text)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    ASTERIA_TimingMarker(d3d12CommandBuffer, text);
+#endif
     WCHAR *wchar_text = WIN_UTF8ToStringW(text);
 
     ID3D12GraphicsCommandList_SetMarker(
@@ -7715,6 +7743,9 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     HRESULT res;
     bool result = true;
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    ASTERIA_TimingComplete(commandBuffer, cancel);
+#endif
     // Perform deferred texture data copies
     for (i = 0; i < commandBuffer->textureDownloadCount; i += 1) {
         if (!cancel) {
@@ -7881,6 +7912,9 @@ static bool D3D12_Submit(
             &barrierDesc);
     }
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    ASTERIA_TimingResolve(d3d12CommandBuffer);
+#endif
     // Notify the command buffer that we have completed recording
     res = ID3D12GraphicsCommandList_Close(d3d12CommandBuffer->graphicsCommandList);
     CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);

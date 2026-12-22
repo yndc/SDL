@@ -501,6 +501,10 @@ endif()
 
 # General includes
 sdl_compile_definitions(PRIVATE "USING_GENERATED_CONFIG_H")
+option(ASTERIA_GPU_TIMING_DIAGNOSTICS "Enable Asteria D3D12 diagnostics" OFF)
+if(ASTERIA_GPU_TIMING_DIAGNOSTICS)
+  sdl_compile_definitions(PRIVATE "ASTERIA_GPU_TIMING_DIAGNOSTICS=1")
+endif()
 sdl_include_directories(
   PRIVATE
     "${SDL3_BINARY_DIR}/include-config-$<LOWER_CASE:$<CONFIG>>/build_config"
