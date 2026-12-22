@@ -6488,6 +6488,14 @@ static bool D3D12_SupportsSwapchainComposition(
     Uint32 colorSpaceSupport;
     HRESULT res;
 
+    // Proton can reject the format query even after creating this SDR swapchain.
+    D3D12WindowData *existingWindowData = D3D12_INTERNAL_FetchWindowData(window);
+    if (swapchainComposition == SDL_GPU_SWAPCHAINCOMPOSITION_SDR &&
+        existingWindowData != NULL && existingWindowData->swapchain != NULL &&
+        existingWindowData->swapchainComposition == SDL_GPU_SWAPCHAINCOMPOSITION_SDR) {
+        return true;
+    }
+
     format = SwapchainCompositionToTextureFormat[swapchainComposition];
 
     formatSupport.Format = format;
