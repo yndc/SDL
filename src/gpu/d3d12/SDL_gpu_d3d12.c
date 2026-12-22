@@ -1221,6 +1221,23 @@ struct D3D12UniformBuffer
 
 #ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
 #include "SDL_asteria_gpu_timing.h"
+#include <SDL3/SDL_asteria_reclamation.h>
+
+static Uint64 ASTERIA_ReclaimStart(void)
+{
+    ASTERIA_ReclaimObserver *observer = (ASTERIA_ReclaimObserver *)SDL_GetPointerProperty(SDL_GetGlobalProperties(), ASTERIA_RECLAIM_PROPERTY, NULL);
+    return observer && observer->active() ? SDL_GetTicksNS() : 0;
+}
+static Uint64 ASTERIA_ReclaimRecord(int stage, Uint64 start)
+{
+    if (start) {
+        Uint64 now = SDL_GetTicksNS();
+        ASTERIA_ReclaimObserver *observer = (ASTERIA_ReclaimObserver *)SDL_GetPointerProperty(SDL_GetGlobalProperties(), ASTERIA_RECLAIM_PROPERTY, NULL);
+        if (observer) observer->record(stage, now - start);
+        return now;
+    }
+    return 0;
+}
 #endif
 // Forward function declarations
 
@@ -1350,7 +1367,13 @@ static void D3D12_INTERNAL_DestroyBuffer(
         &buffer->cbvDescriptor);
 
     if (buffer->handle) {
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+        Uint64 asteriaFreeClock = ASTERIA_ReclaimStart();
+#endif
         ID3D12Resource_Release(buffer->handle);
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+        ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_BUFFER_FREE, asteriaFreeClock);
+#endif
     }
     SDL_free(buffer);
 }
@@ -1429,7 +1452,13 @@ static void D3D12_INTERNAL_DestroyTexture(
         &texture->srvHandle);
 
     if (texture->resource) {
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+        Uint64 asteriaFreeClock = ASTERIA_ReclaimStart();
+#endif
         ID3D12Resource_Release(texture->resource);
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+        ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_TEXTURE_FREE, asteriaFreeClock);
+#endif
     }
 
     SDL_free(texture);
@@ -7629,7 +7658,13 @@ static bool D3D12_WaitAndAcquireSwapchainTexture(
 
 static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
 {
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    Uint64 asteriaDestroyClock = ASTERIA_ReclaimStart();
+#endif
     SDL_LockMutex(renderer->disposeLock);
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_DISPOSE_LOCK, asteriaDestroyClock);
+#endif
 
     for (Sint32 i = renderer->buffersToDestroyCount - 1; i >= 0; i -= 1) {
         if (SDL_GetAtomicInt(&renderer->buffersToDestroy[i]->referenceCount) == 0) {
@@ -7685,6 +7720,9 @@ static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer)
     }
 
     SDL_UnlockMutex(renderer->disposeLock);
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_DESTROYS, asteriaDestroyClock);
+#endif
 }
 
 static bool D3D12_INTERNAL_CopyTextureDownload(
@@ -7761,6 +7799,9 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
         return false;
     }
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    Uint64 asteriaClock = ASTERIA_ReclaimStart();
+#endif
     res = ID3D12CommandAllocator_Reset(commandBuffer->commandAllocator);
     CHECK_D3D12_ERROR_AND_RETURN("Could not reset command allocator", false);
 
@@ -7770,6 +7811,9 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
         NULL);
     CHECK_D3D12_ERROR_AND_RETURN("Could not reset command list", false);
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    asteriaClock = ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_RESET, asteriaClock);
+#endif
     // Return descriptor heaps to pool, pools own their own locks
     for (i = 0; i < commandBuffer->usedDescriptorHeapCount; i += 1) {
         D3D12_INTERNAL_ReturnGPUDescriptorHeapToPool(
@@ -7781,6 +7825,9 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV] = NULL;
     commandBuffer->gpuDescriptorHeaps[D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER] = NULL;
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    asteriaClock = ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_DESCRIPTORS, asteriaClock);
+#endif
     // Uniform buffers are now available
     SDL_LockMutex(renderer->acquireUniformBufferLock);
 
@@ -7793,6 +7840,9 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
 
     SDL_UnlockMutex(renderer->acquireUniformBufferLock);
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    asteriaClock = ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_UNIFORMS, asteriaClock);
+#endif
     // TODO: More reference counting
 
     for (i = 0; i < commandBuffer->usedTextureCount; i += 1) {
@@ -7821,6 +7871,9 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
     }
     commandBuffer->usedComputePipelineCount = 0;
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    asteriaClock = ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_REFERENCES, asteriaClock);
+#endif
     // Reset presentation
     commandBuffer->presentDataCount = 0;
 
@@ -8132,9 +8185,15 @@ static bool D3D12_WaitForFences(
     D3D12Fence *fence;
     HANDLE *events = SDL_stack_alloc(HANDLE, numFences);
     HRESULT res;
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    Uint64 asteriaClock = ASTERIA_ReclaimStart();
+#endif
 
     SDL_LockMutex(renderer->submitLock);
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    asteriaClock = ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_LOCK, asteriaClock);
+#endif
     for (Uint32 i = 0; i < numFences; i += 1) {
         fence = (D3D12Fence *)fences[i];
 
@@ -8147,12 +8206,18 @@ static bool D3D12_WaitForFences(
         events[i] = fence->event;
     }
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    asteriaClock = ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_EVENT, asteriaClock);
+#endif
     DWORD waitResult = WaitForMultipleObjects(
         numFences,
         events,
         waitAll,
         INFINITE);
 
+#ifdef ASTERIA_GPU_TIMING_DIAGNOSTICS
+    asteriaClock = ASTERIA_ReclaimRecord(ASTERIA_RECLAIM_WAIT, asteriaClock);
+#endif
     if (waitResult == WAIT_FAILED) {
         SDL_UnlockMutex(renderer->submitLock);
         SET_STRING_ERROR_AND_RETURN("Wait failed", false); // TODO: is there a better way to report this?
