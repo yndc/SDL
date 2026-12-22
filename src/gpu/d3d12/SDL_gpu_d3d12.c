@@ -1012,6 +1012,7 @@ struct D3D12CommandBuffer
     bool needFragmentStorageBufferBind;
     bool needFragmentUniformBufferBind[MAX_UNIFORM_BUFFERS_PER_STAGE];
 
+    bool needComputeReadWriteBind;
     bool needComputeSamplerBind;
     bool needComputeReadOnlyStorageTextureBind;
     bool needComputeReadOnlyStorageBufferBind;
@@ -2355,7 +2356,6 @@ static D3D12DescriptorHeap *D3D12_INTERNAL_AcquireGPUDescriptorHeapFromPool(
     }
     SDL_UnlockMutex(pool->lock);
 
-    D3D12_INTERNAL_TrackGPUDescriptorHeap(commandBuffer, result);
     return result;
 }
 
@@ -4931,26 +4931,7 @@ static void D3D12_PushFragmentUniformData(
         length);
 }
 
-static void D3D12_INTERNAL_SetGPUDescriptorHeaps(D3D12CommandBuffer *commandBuffer)
-{
-    ID3D12DescriptorHeap *heaps[2];
-    D3D12DescriptorHeap *viewHeap;
-    D3D12DescriptorHeap *samplerHeap;
-
-    viewHeap = D3D12_INTERNAL_AcquireGPUDescriptorHeapFromPool(commandBuffer, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    samplerHeap = D3D12_INTERNAL_AcquireGPUDescriptorHeapFromPool(commandBuffer, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-
-    commandBuffer->gpuDescriptorHeaps[0] = viewHeap;
-    commandBuffer->gpuDescriptorHeaps[1] = samplerHeap;
-
-    heaps[0] = viewHeap->handle;
-    heaps[1] = samplerHeap->handle;
-
-    ID3D12GraphicsCommandList_SetDescriptorHeaps(
-        commandBuffer->graphicsCommandList,
-        2,
-        heaps);
-}
+#include "SDL_asteria_descriptor_heaps.h"
 
 static void D3D12_INTERNAL_WriteGPUDescriptors(
     D3D12CommandBuffer *commandBuffer,
@@ -4962,14 +4943,8 @@ static void D3D12_INTERNAL_WriteGPUDescriptors(
     D3D12DescriptorHeap *heap;
     D3D12_CPU_DESCRIPTOR_HANDLE gpuHeapCpuHandle;
 
-    /* Descriptor overflow, acquire new heaps */
-    if (commandBuffer->gpuDescriptorHeaps[heapType]->currentDescriptorIndex >= commandBuffer->gpuDescriptorHeaps[heapType]->maxDescriptors) {
-        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
-    }
-
     heap = commandBuffer->gpuDescriptorHeaps[heapType];
-
-    // FIXME: need to error on overflow
+    SDL_assert(ASTERIA_HeapHasSpace(heap, resourceHandleCount));
     gpuHeapCpuHandle.ptr = heap->descriptorHeapCPUStart.ptr + (heap->currentDescriptorIndex * heap->descriptorSize);
     gpuBaseDescriptor->ptr = heap->descriptorHeapGPUStart.ptr + (heap->currentDescriptorIndex * heap->descriptorSize);
 
@@ -4990,14 +4965,15 @@ static void D3D12_INTERNAL_WriteGPUDescriptors(
     }
 }
 
-static void D3D12_INTERNAL_BindGraphicsResources(
+static bool D3D12_INTERNAL_BindGraphicsResources(
     D3D12CommandBuffer *commandBuffer)
 {
     D3D12GraphicsPipeline *graphicsPipeline = commandBuffer->currentGraphicsPipeline;
-
-    /* Acquire GPU descriptor heaps if we haven't yet */
-    if (commandBuffer->gpuDescriptorHeaps[0] == NULL) {
-        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
+    const Uint32 samplers = graphicsPipeline->header.num_vertex_samplers + graphicsPipeline->header.num_fragment_samplers;
+    const Uint32 views = samplers + graphicsPipeline->header.num_vertex_storage_textures + graphicsPipeline->header.num_vertex_storage_buffers +
+                         graphicsPipeline->header.num_fragment_storage_textures + graphicsPipeline->header.num_fragment_storage_buffers;
+    if (!ASTERIA_PrepareDescriptorHeaps(commandBuffer, views, samplers)) {
+        return false;
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
@@ -5201,6 +5177,7 @@ static void D3D12_INTERNAL_BindGraphicsResources(
             commandBuffer->needFragmentUniformBufferBind[i] = false;
         }
     }
+    return true;
 }
 
 static void D3D12_DrawIndexedPrimitives(
@@ -5212,7 +5189,9 @@ static void D3D12_DrawIndexedPrimitives(
     Uint32 firstInstance)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer)) {
+        return;
+    }
 
     ID3D12GraphicsCommandList_DrawIndexedInstanced(
         d3d12CommandBuffer->graphicsCommandList,
@@ -5231,7 +5210,9 @@ static void D3D12_DrawPrimitives(
     Uint32 firstInstance)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
-    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer)) {
+        return;
+    }
 
     ID3D12GraphicsCommandList_DrawInstanced(
         d3d12CommandBuffer->graphicsCommandList,
@@ -5250,7 +5231,9 @@ static void D3D12_DrawPrimitivesIndirect(
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
     D3D12Buffer *d3d12Buffer = ((D3D12BufferContainer *)buffer)->activeBuffer;
 
-    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer)) {
+        return;
+    }
 
     ID3D12GraphicsCommandList_ExecuteIndirect(
         d3d12CommandBuffer->graphicsCommandList,
@@ -5273,7 +5256,9 @@ static void D3D12_DrawIndexedPrimitivesIndirect(
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
     D3D12Buffer *d3d12Buffer = ((D3D12BufferContainer *)buffer)->activeBuffer;
 
-    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer)) {
+        return;
+    }
 
     ID3D12GraphicsCommandList_ExecuteIndirect(
         d3d12CommandBuffer->graphicsCommandList,
@@ -5433,14 +5418,7 @@ static void D3D12_BindComputePipeline(
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
 
-    /* Acquire GPU descriptor heaps if we haven't yet */
-    if (d3d12CommandBuffer->gpuDescriptorHeaps[0] == NULL) {
-        D3D12_INTERNAL_SetGPUDescriptorHeaps(d3d12CommandBuffer);
-    }
-
     D3D12ComputePipeline *pipeline = (D3D12ComputePipeline *)computePipeline;
-    D3D12_CPU_DESCRIPTOR_HANDLE cpuHandles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
-    D3D12_GPU_DESCRIPTOR_HANDLE gpuDescriptorHandle;
 
     ID3D12GraphicsCommandList_SetPipelineState(
         d3d12CommandBuffer->graphicsCommandList,
@@ -5469,41 +5447,24 @@ static void D3D12_BindComputePipeline(
 
     D3D12_INTERNAL_TrackComputePipeline(d3d12CommandBuffer, pipeline);
 
-    // Bind write-only resources after setting root signature
-    if (pipeline->header.numReadWriteStorageTextures > 0) {
-        for (Uint32 i = 0; i < pipeline->header.numReadWriteStorageTextures; i += 1) {
-            cpuHandles[i] = d3d12CommandBuffer->computeReadWriteStorageTextureDescriptorHandles[i];
-        }
+    d3d12CommandBuffer->needComputeReadWriteBind = true;
+}
 
-        D3D12_INTERNAL_WriteGPUDescriptors(
-            d3d12CommandBuffer,
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            cpuHandles,
-            d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount,
-            &gpuDescriptorHandle);
-
-        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
-            d3d12CommandBuffer->graphicsCommandList,
-            d3d12CommandBuffer->currentComputePipeline->rootSignature->readWriteStorageTextureRootIndex,
-            gpuDescriptorHandle);
+static void ASTERIA_BindComputeOutputs(D3D12CommandBuffer *commandBuffer)
+{
+    D3D12ComputePipeline *pipeline = commandBuffer->currentComputePipeline;
+    D3D12_GPU_DESCRIPTOR_HANDLE table;
+    if (pipeline->header.numReadWriteStorageTextures) {
+        D3D12_INTERNAL_WriteGPUDescriptors(commandBuffer, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            commandBuffer->computeReadWriteStorageTextureDescriptorHandles, pipeline->header.numReadWriteStorageTextures, &table);
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(commandBuffer->graphicsCommandList,
+            pipeline->rootSignature->readWriteStorageTextureRootIndex, table);
     }
-
-    if (pipeline->header.numReadWriteStorageBuffers > 0) {
-        for (Uint32 i = 0; i < pipeline->header.numReadWriteStorageBuffers; i += 1) {
-            cpuHandles[i] = d3d12CommandBuffer->computeReadWriteStorageBufferDescriptorHandles[i];
-        }
-
-        D3D12_INTERNAL_WriteGPUDescriptors(
-            d3d12CommandBuffer,
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            cpuHandles,
-            d3d12CommandBuffer->computeReadWriteStorageBufferCount,
-            &gpuDescriptorHandle);
-
-        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
-            d3d12CommandBuffer->graphicsCommandList,
-            d3d12CommandBuffer->currentComputePipeline->rootSignature->readWriteStorageBufferRootIndex,
-            gpuDescriptorHandle);
+    if (pipeline->header.numReadWriteStorageBuffers) {
+        D3D12_INTERNAL_WriteGPUDescriptors(commandBuffer, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            commandBuffer->computeReadWriteStorageBufferDescriptorHandles, pipeline->header.numReadWriteStorageBuffers, &table);
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(commandBuffer->graphicsCommandList,
+            pipeline->rootSignature->readWriteStorageBufferRootIndex, table);
     }
 }
 
@@ -5630,14 +5591,19 @@ static void D3D12_PushComputeUniformData(
         length);
 }
 
-static void D3D12_INTERNAL_BindComputeResources(
+static bool D3D12_INTERNAL_BindComputeResources(
     D3D12CommandBuffer *commandBuffer)
 {
     D3D12ComputePipeline *computePipeline = commandBuffer->currentComputePipeline;
-
-    /* Acquire GPU descriptor heaps if we haven't yet */
-    if (commandBuffer->gpuDescriptorHeaps[0] == NULL) {
-        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
+    const Uint32 samplers = computePipeline->header.numSamplers;
+    const Uint32 views = samplers + computePipeline->header.numReadonlyStorageTextures + computePipeline->header.numReadonlyStorageBuffers +
+                         computePipeline->header.numReadWriteStorageTextures + computePipeline->header.numReadWriteStorageBuffers;
+    if (!ASTERIA_PrepareDescriptorHeaps(commandBuffer, views, samplers)) {
+        return false;
+    }
+    if (commandBuffer->needComputeReadWriteBind) {
+        ASTERIA_BindComputeOutputs(commandBuffer);
+        commandBuffer->needComputeReadWriteBind = false;
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
@@ -5733,6 +5699,7 @@ static void D3D12_INTERNAL_BindComputeResources(
         }
         commandBuffer->needComputeUniformBufferBind[i] = false;
     }
+    return true;
 }
 
 static void D3D12_DispatchCompute(
@@ -5743,7 +5710,9 @@ static void D3D12_DispatchCompute(
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
 
-    D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer)) {
+        return;
+    }
     ID3D12GraphicsCommandList_Dispatch(
         d3d12CommandBuffer->graphicsCommandList,
         groupcountX,
@@ -5759,7 +5728,9 @@ static void D3D12_DispatchComputeIndirect(
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
     D3D12Buffer *d3d12Buffer = ((D3D12BufferContainer *)buffer)->activeBuffer;
 
-    D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer);
+    if (!D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer)) {
+        return;
+    }
     ID3D12GraphicsCommandList_ExecuteIndirect(
         d3d12CommandBuffer->graphicsCommandList,
         d3d12CommandBuffer->renderer->indirectDispatchCommandSignature,
