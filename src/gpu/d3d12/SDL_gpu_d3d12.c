@@ -19,7 +19,9 @@
   3. This notice may not be removed or altered from any source distribution.
 */
 
+/* Locally modified: hashed command-buffer membership for GPU buffers. */
 #include "SDL_internal.h"
+#include "SDL_hashtable.h"
 
 #ifdef SDL_GPU_D3D12
 
@@ -1058,6 +1060,7 @@ struct D3D12CommandBuffer
     Uint32 usedTextureCount;
     Uint32 usedTextureCapacity;
 
+    SDL_HashTable *usedBufferSet;
     D3D12Buffer **usedBuffers;
     Uint32 usedBufferCount;
     Uint32 usedBufferCapacity;
@@ -1588,6 +1591,7 @@ static void D3D12_INTERNAL_DestroyCommandBuffer(D3D12CommandBuffer *commandBuffe
     }
     SDL_free(commandBuffer->presentDatas);
     SDL_free(commandBuffer->usedTextures);
+    SDL_DestroyHashTable(commandBuffer->usedBufferSet);
     SDL_free(commandBuffer->usedBuffers);
     SDL_free(commandBuffer->usedSamplers);
     SDL_free(commandBuffer->usedGraphicsPipelines);
@@ -2004,12 +2008,30 @@ static void D3D12_INTERNAL_TrackBuffer(
     D3D12CommandBuffer *commandBuffer,
     D3D12Buffer *buffer)
 {
-    TRACK_RESOURCE(
-        buffer,
-        D3D12Buffer *,
-        usedBuffers,
-        usedBufferCount,
-        usedBufferCapacity)
+    if (commandBuffer->usedBufferSet && SDL_FindInHashTable(commandBuffer->usedBufferSet, buffer, NULL)) {
+        return;
+    }
+    if (commandBuffer->usedBufferCount == commandBuffer->usedBufferCapacity) {
+        Uint32 capacity = commandBuffer->usedBufferCapacity * 2;
+        D3D12Buffer **resized = (D3D12Buffer **)SDL_realloc(commandBuffer->usedBuffers, capacity * sizeof(D3D12Buffer *));
+        if (resized) {
+            commandBuffer->usedBuffers = resized;
+            commandBuffer->usedBufferCapacity = capacity;
+        }
+    }
+    /* The array still owns exactly one reference per entry and retires after
+       the fence. If the set cannot grow, discard it and use upstream's linear
+       path for this command buffer's lifetime; membership must stay exact. */
+    if (commandBuffer->usedBufferSet &&
+        commandBuffer->usedBufferCount < commandBuffer->usedBufferCapacity &&
+        SDL_InsertIntoHashTable(commandBuffer->usedBufferSet, buffer, buffer, false)) {
+        commandBuffer->usedBuffers[commandBuffer->usedBufferCount++] = buffer;
+        SDL_AtomicIncRef(&buffer->referenceCount);
+        return;
+    }
+    SDL_DestroyHashTable(commandBuffer->usedBufferSet);
+    commandBuffer->usedBufferSet = NULL;
+    TRACK_RESOURCE(buffer, D3D12Buffer *, usedBuffers, usedBufferCount, usedBufferCapacity)
 }
 
 static void D3D12_INTERNAL_TrackSampler(
@@ -7289,8 +7311,10 @@ static bool D3D12_INTERNAL_AllocateCommandBuffer(
     commandBuffer->usedTextures = (D3D12Texture **)SDL_calloc(
         commandBuffer->usedTextureCapacity, sizeof(D3D12Texture *));
 
+    commandBuffer->usedBufferSet = SDL_CreateHashTable(64, false, SDL_HashPointer, SDL_KeyMatchPointer, NULL, NULL);
     commandBuffer->usedBufferCapacity = 4;
     commandBuffer->usedBufferCount = 0;
+    SDL_ClearHashTable(commandBuffer->usedBufferSet);
     commandBuffer->usedBuffers = (D3D12Buffer **)SDL_calloc(
         commandBuffer->usedBufferCapacity, sizeof(D3D12Buffer *));
 
@@ -7327,6 +7351,7 @@ static bool D3D12_INTERNAL_AllocateCommandBuffer(
     if (
         (!commandBuffer->presentDatas) ||
         (!commandBuffer->usedTextures) ||
+        (!commandBuffer->usedBufferSet) ||
         (!commandBuffer->usedBuffers) ||
         (!commandBuffer->usedSamplers) ||
         (!commandBuffer->usedGraphicsPipelines) ||
@@ -7769,6 +7794,7 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
         (void)SDL_AtomicDecRef(&commandBuffer->usedBuffers[i]->referenceCount);
     }
     commandBuffer->usedBufferCount = 0;
+    SDL_ClearHashTable(commandBuffer->usedBufferSet);
 
     for (i = 0; i < commandBuffer->usedSamplerCount; i += 1) {
         (void)SDL_AtomicDecRef(&commandBuffer->usedSamplers[i]->referenceCount);
